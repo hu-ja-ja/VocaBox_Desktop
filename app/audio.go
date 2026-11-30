@@ -40,16 +40,13 @@ const (
 )
 
 // Windows' MPEG-4 file source reads a fragmented track through a window of
-// mediaStackWindow bytes and drops a fragment whose styp/moof header lands on
-// the window's last mediaStackGuard bytes: the track ends there, a few seconds
-// short. A segment boundary that happens to fall on such an edge is rare but a
-// real track hit it, so the writer keeps fragment headers off the edges.
-// shortcut: the window size and guard are measured on one Windows build;
-// revisit if a track still ends short after a Windows update.
-const (
-	mediaStackWindow = 2*1024*1024 + 512*1024 // 2.5 MiB
-	mediaStackGuard  = 32
-)
+// mediaStackWindow bytes and drops a fragment whose styp/moof header crosses
+// the window's end: the track ends there, a few seconds short. A segment
+// boundary that happens to fall on such an edge is rare but a real track hit
+// it, so the writer keeps every fragment header inside one window.
+// shortcut: the window size is measured on one Windows build; revisit if a
+// track still ends short after a Windows update.
+const mediaStackWindow = 64 * 1024
 
 // errAudioTrack is returned for an ID that cannot name a saved track: the
 // saved mylists are hand-editable files, and only a watch ID names one.
@@ -421,7 +418,7 @@ func (n *Nico) copyAudio(media *m3u8.MediaPlaylist, playlistURL string, out io.W
 }
 
 // writeSegment writes one segment's boxes, moving its fragment header past a
-// media stack read window edge first when it would land on one.
+// media stack read window edge first when it would cross one.
 func writeSegment(out io.Writer, written int64, body []byte) (int64, error) {
 	if pad := mediaStackPad(written, fragmentHeaderLen(body)); pad != nil {
 		if _, err := out.Write(pad); err != nil {
@@ -468,19 +465,15 @@ func fragmentHeaderLen(b []byte) int {
 	}
 }
 
-// windowEdgeAtOrAfter is the first media stack read window edge at or after
-// off: a fragment header there ends the track at that fragment.
+// windowEdgeAtOrAfter is the first media stack read window edge after off: a
+// fragment header crossing it ends the track at that fragment.
 func windowEdgeAtOrAfter(off int64) int64 {
-	edge := (off+mediaStackGuard)/mediaStackWindow*mediaStackWindow - mediaStackGuard
-	if edge < off {
-		edge += mediaStackWindow
-	}
-	return edge
+	return (off/mediaStackWindow + 1) * mediaStackWindow
 }
 
 // mediaStackPad is the free box to write before a fragment whose header of
-// headerLen bytes at output offset off would land on a read window edge, nil
-// when it lands clear of every edge. The box moves the header past the edge.
+// headerLen bytes at output offset off would cross a read window edge, nil
+// when it fits inside one window. The box moves the header past the edge.
 func mediaStackPad(off int64, headerLen int) []byte {
 	if headerLen <= 0 {
 		return nil
@@ -506,7 +499,7 @@ func freeBox(size int) []byte {
 }
 
 // padFragmentHeaders returns b with a free box ahead of every fragment whose
-// styp/moof header would land on a media stack read window edge, so no fragment
+// styp/moof header would cross a media stack read window edge, so no fragment
 // is lost on playback. b itself comes back when no header needs moving.
 func padFragmentHeaders(b []byte) []byte {
 	var out []byte
@@ -627,7 +620,7 @@ func dropSegmentIndexes(b []byte) []byte {
 
 // repairSavedAudio rewrites a track saved in a shape the media stack plays
 // short: the per-segment indexes a track saved before they were left out
-// carries, and a fragment header landing on a read window edge. The file is
+// carries, and a fragment header crossing a read window edge. The file is
 // rewritten once; one already in shape is left alone.
 func repairSavedAudio(path string) {
 	f, err := os.Open(path)
@@ -658,9 +651,9 @@ func repairSavedAudio(path string) {
 const boxWalkLimit = 1 << 12
 
 // audioNeedsRepair reports whether the saved track still holds a per-segment
-// sidx box or a fragment header on a media stack read window edge. It walks the
-// top-level boxes by their headers alone, so a track already repaired costs no
-// read of its media on every play.
+// sidx box or a fragment header crossing a media stack read window edge. It
+// walks the top-level boxes by their headers alone, so a track already
+// repaired costs no read of its media on every play.
 func audioNeedsRepair(f *os.File) bool {
 	var header [16]byte
 	for off, boxes := int64(0), 0; boxes < boxWalkLimit; boxes++ {

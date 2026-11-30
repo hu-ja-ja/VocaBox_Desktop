@@ -326,12 +326,11 @@ func TestDropSegmentIndexes(t *testing.T) {
 }
 
 // TestAudioNeedsRepair checks the cheap question the repair asks first: a
-// segment with its index or a fragment header on a read window edge says yes,
-// and one already in shape says no.
+// segment with its index or a fragment header crossing a read window edge says
+// yes, and one already in shape says no.
 func TestAudioNeedsRepair(t *testing.T) {
-	edge := mediaStackWindow - mediaStackGuard
 	onEdge := append(
-		audioTestBox("free", make([]byte, edge-4-8)),
+		audioTestBox("free", make([]byte, mediaStackWindow-4-8)),
 		audioTestBox("styp", nil)...,
 	)
 	dir := t.TempDir()
@@ -342,7 +341,7 @@ func TestAudioNeedsRepair(t *testing.T) {
 	}{
 		{"indexed", audioTestSegment(0x11), true},
 		{"repaired", audioTestSavedSegment(0x11), false},
-		{"on edge", onEdge, true},
+		{"crossing edge", onEdge, true},
 	} {
 		path := filepath.Join(dir, tc.name+".m4a")
 		if err := os.WriteFile(path, tc.body, 0o644); err != nil {
@@ -360,19 +359,23 @@ func TestAudioNeedsRepair(t *testing.T) {
 	}
 }
 
-// TestMediaStackPad checks the guard the writer keeps: a header clear of every
-// window edge needs no box, and one on an edge is moved past it.
+// TestMediaStackPad checks the guard the writer keeps: a header that fits in
+// one window needs no box, and one that crosses an edge is moved past it.
 func TestMediaStackPad(t *testing.T) {
-	edge := int64(mediaStackWindow - mediaStackGuard)
+	edge := int64(mediaStackWindow)
 	if pad := mediaStackPad(0, 128); pad != nil {
 		t.Fatalf("a header clear of the edge was padded: %v", pad)
 	}
 	pad := mediaStackPad(edge-4, 128)
 	if len(pad) < 8 {
-		t.Fatalf("a header on the edge was not moved: %v", pad)
+		t.Fatalf("a header crossing the edge was not moved: %v", pad)
 	}
 	if start := edge - 4 + int64(len(pad)); start <= edge {
 		t.Fatalf("the header starts at %d, not past the edge %d", start, edge)
+	}
+	crossing := mediaStackPad(edge-100, 128)
+	if len(crossing) < 8 || edge-100+int64(len(crossing)) <= edge {
+		t.Fatalf("a header ending past the edge was not moved: %v", crossing)
 	}
 	if pad := mediaStackPad(mediaStackWindow, 128); pad != nil {
 		t.Fatalf("the next window's header was padded: %v", pad)
@@ -382,10 +385,11 @@ func TestMediaStackPad(t *testing.T) {
 	}
 }
 
-// TestPadFragmentHeaders checks the repair: a fragment header on a read window
-// edge is moved past it with a free box, and one already clear is left alone.
+// TestPadFragmentHeaders checks the repair: a fragment header crossing a read
+// window edge is moved past it with a free box, and one already clear is left
+// alone.
 func TestPadFragmentHeaders(t *testing.T) {
-	edge := mediaStackWindow - mediaStackGuard
+	edge := mediaStackWindow
 	init := mvhdInit(0, 1000)
 	// A free box ahead of the first fragment puts its styp four bytes before
 	// the first window edge.
@@ -394,7 +398,7 @@ func TestPadFragmentHeaders(t *testing.T) {
 
 	got := padFragmentHeaders(body)
 	if len(got) == len(body) {
-		t.Fatal("a fragment header on the edge was not moved")
+		t.Fatal("a fragment header crossing the edge was not moved")
 	}
 	if !bytes.HasPrefix(got, body[:len(init)+len(filler)]) {
 		t.Fatal("the bytes before the fragment changed")
@@ -411,10 +415,10 @@ func TestPadFragmentHeaders(t *testing.T) {
 }
 
 // TestWriteSegmentPadsHeaderOnWindowEdge checks the save path: a segment whose
-// header lands on a read window edge is written behind a free box, and one
+// header crosses a read window edge is written behind a free box, and one
 // clear of every edge is written as it is.
 func TestWriteSegmentPadsHeaderOnWindowEdge(t *testing.T) {
-	edge := int64(mediaStackWindow - mediaStackGuard)
+	edge := int64(mediaStackWindow)
 	seg := audioTestSavedSegment(0x11)
 	var out bytes.Buffer
 	written, err := writeSegment(&out, edge-4, seg)
